@@ -27,6 +27,7 @@ Messages use Ollama's format: {"role": "system" | "user" | "assistant", "content
 
 import base64
 import json
+import queue
 import threading
 import time
 from types import SimpleNamespace
@@ -81,6 +82,10 @@ class ResponseError(Exception):
         self.status_code = status_code
 
 
+class ReplyCutOff(Exception):
+    """A reply stopped partway through. The part already shown is kept."""
+
+
 class _TryNext(Exception):
     """One model couldn't answer (busy, out of quota, timed out); move on to the next."""
 
@@ -132,12 +137,21 @@ CHAIN = (
 # After a model fails, skip it for a while so later messages don't wait on it again. These
 # timers are shared by everyone using the app (the client is created once per server).
 REST_SECONDS_OUT_OF_QUOTA = 300   # 429: free limit used up, check again in 5 minutes
-REST_SECONDS_OTHER = 30           # busy, timed out, or another error
+REST_SECONDS_OTHER = 30           # busy or another error
+REST_SECONDS_SLOW = 120           # went quiet (no words in time): likely stuck, skip it longer
+
+# Nobody waits longer than this for a reply to start. (Measured: healthy models start writing
+# in 0.5-3 s; a stuck Gemini once sat silent for ~58 s.)
+TOTAL_WAIT_SECONDS = 10
+# If the model being asked is still silent after this long, the next model is started alongside
+# it and whichever starts writing first answers. A model that fails outright (e.g. out of free
+# quota) hands over to the next one immediately.
+HEDGE_SECONDS = 3.5
 
 # Cloudflare's Gemma 4 "thinks" silently before writing (measured: 3-6 s for "hi" or "2+2",
-# 9 s before a long answer). For text messages that's turned off so replies start right away;
-# messages with a new photo (mostly homework) keep thinking, where accuracy matters more.
-CLOUDFLARE_THINK_ON_TEXT = False
+# 9 s before a long answer, up to ~10 s on photos). That doesn't fit the 10-second limit, so
+# it's off for all messages. Set to True to bring thinking back (slower, a bit more careful).
+CLOUDFLARE_THINKING = False
 
 # Gemini thinks before it answers; "low" keeps that short so replies start sooner.
 # ("minimal" would be faster, but Gemini 3.8 Flash rejects it.)
@@ -194,7 +208,12 @@ class Client:
         return awake or steps
 
     def _rest(self, provider, name, reason):
-        seconds = REST_SECONDS_OUT_OF_QUOTA if reason.status_code == 429 else REST_SECONDS_OTHER
+        if reason.status_code == 429:
+            seconds = REST_SECONDS_OUT_OF_QUOTA
+        elif reason.status_code == "slow":
+            seconds = REST_SECONDS_SLOW
+        else:
+            seconds = REST_SECONDS_OTHER
         self._resting[(provider, name)] = time.time() + seconds
         print(f"AI {provider}/{name} unavailable ({reason.status_code or reason}); "
               f"skipping it for {seconds}s and trying the next model")
@@ -242,32 +261,118 @@ class Client:
             print("AI timing:", _report_text(report))
 
     def _stream(self, steps, messages, format, temperature):
+        """Stream a reply, starting a backup model alongside a silent one so the first words
+        arrive within TOTAL_WAIT_SECONDS. Raises ResponseError if nothing answered in time and
+        ReplyCutOff if a reply stopped partway through."""
         report = _new_report()
+        events = queue.Queue()      # (attempt number, kind, value) from the helper threads
+        stops = {}                  # attempt number -> Event that tells its thread to stop
+        launched_at = {}
+        active = set()
+        deadline = report["started"] + TOTAL_WAIT_SECONDS
+        state = {"next": 0, "last_launch": 0.0}
+        winner = None
         last = None
-        for provider, name in steps:
-            started = False
-            tried = time.time()
-            try:
-                for text in self._ask_stream(provider, name, messages, format, temperature):
-                    if text:
-                        if not started:
-                            started = True
-                            self._awake(provider, name)
-                            report["first_words_s"] = time.time() - report["started"]
-                        yield _wrap(text)
-                self._finish(report, provider, name, tried, ok=True)
-                return
-            except _TryNext as reason:
-                # Once part of a reply has been shown, switching models would mix two answers.
-                if started:
-                    self._finish(report, provider, name, tried, ok=False, reason=reason)
-                    self._finish(report, None, None, None, ok=False)
-                    raise _final_error(reason) from reason
-                self._finish(report, provider, name, tried, ok=False, reason=reason)
-                self._rest(provider, name, reason)
+
+        def launch_next():
+            i = state["next"]
+            if i >= len(steps):
+                return False
+            state["next"] += 1
+            state["last_launch"] = time.time()
+            provider, name = steps[i]
+            stop = threading.Event()
+            stops[i], launched_at[i] = stop, time.time()
+            active.add(i)
+
+            def run():
+                _local.report = report  # notes made on this thread go into this reply's report
+                try:
+                    for piece in self._ask_stream(provider, name, messages, format, temperature):
+                        if stop.is_set():
+                            return
+                        events.put((i, "piece", piece))
+                    events.put((i, "end", None))
+                except BaseException as error:  # handed to the loop below
+                    events.put((i, "error", error))
+
+            threading.Thread(target=run, daemon=True).start()
+            return True
+
+        def give_up_on(i, reason):
+            provider, name = steps[i]
+            active.discard(i)
+            stops[i].set()
+            self._finish(report, provider, name, launched_at[i], ok=False, reason=reason)
+            self._rest(provider, name, reason)
+
+        try:
+            launch_next()
+            # 1) Wait for the first words from any model.
+            while winner is None:
+                now = time.time()
+                if now >= deadline:
+                    break
+                more_left = state["next"] < len(steps)
+                next_hedge = state["last_launch"] + HEDGE_SECONDS if more_left else deadline
+                try:
+                    i, kind, value = events.get(timeout=max(0.01, min(deadline, next_hedge) - now))
+                except queue.Empty:
+                    if time.time() < deadline and more_left and time.time() >= next_hedge:
+                        launch_next()  # still silent: start the next model alongside it
+                    continue
+                if i not in active:
+                    continue  # a model we already gave up on
+                if kind == "piece":
+                    if value:
+                        winner = i
+                        provider, name = steps[i]
+                        self._awake(provider, name)
+                        report["first_words_s"] = time.time() - report["started"]
+                        yield _wrap(value)
+                    continue
+                reason = value if isinstance(value, _TryNext) else _TryNext(
+                    "finished without saying anything" if kind == "end" else f"{type(value).__name__}: {value}")
+                give_up_on(i, reason)
                 last = reason
-        self._finish(report, None, None, None, ok=False)
-        raise _final_error(last)
+                if not launch_next() and not active:
+                    break  # every model failed
+
+            if winner is None:
+                for i in list(active):  # still silent at the deadline
+                    give_up_on(i, _TryNext(f"no words within {TOTAL_WAIT_SECONDS}s", "slow"))
+                    last = _TryNext(f"no words within {TOTAL_WAIT_SECONDS}s", "slow")
+                self._finish(report, None, None, None, ok=False)
+                raise _final_error(last)
+
+            # 2) Stop the slower models; they're skipped for a while since they were stuck.
+            for i in list(active):
+                if i != winner:
+                    give_up_on(i, _TryNext("slower than another model", "slow"))
+
+            # 3) Pass along the rest of the winning reply.
+            while True:
+                try:
+                    i, kind, value = events.get(timeout=self._timeout)
+                except queue.Empty:
+                    _note("reply stopped coming in")
+                    raise ReplyCutOff("the reply stopped coming in")
+                if i != winner:
+                    continue
+                if kind == "piece":
+                    if value:
+                        yield _wrap(value)
+                elif kind == "end":
+                    provider, name = steps[winner]
+                    active.discard(winner)
+                    self._finish(report, provider, name, launched_at[winner], ok=True)
+                    return
+                else:
+                    _note(f"reply cut off: {value}")
+                    raise ReplyCutOff(str(value))
+        finally:
+            for stop in stops.values():
+                stop.set()
 
     # ---------- one attempt ----------
 
@@ -320,8 +425,7 @@ class Client:
     def _openai_style(self, provider, name, messages, format, temperature, stream):
         """Cloudflare and Groq both speak the OpenAI chat format."""
         extra = {}
-        newest_has_images = bool(messages and messages[-1].get("images"))
-        if provider == "cloudflare" and CLOUDFLARE_THINK_ON_TEXT is False and not newest_has_images:
+        if provider == "cloudflare" and not CLOUDFLARE_THINKING:
             # Gemma otherwise "thinks" silently for 3-10 s before writing anything.
             extra["chat_template_kwargs"] = {"enable_thinking": False}
         if not extra:

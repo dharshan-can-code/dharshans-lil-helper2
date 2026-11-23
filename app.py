@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import html
+import importlib
 import secrets
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from io import BytesIO
@@ -15,7 +16,6 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 import gemini_client
-from gemini_client import Client
 from PIL import Image, ImageOps
 from streamlit_cookies_controller import CookieController
 from supabase import Client as SupabaseClient
@@ -34,7 +34,7 @@ st.set_page_config(
     page_title="dharshan's lil buddy",
     page_icon=LOGO_PATH,
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
@@ -267,7 +267,7 @@ st.markdown(
     }
 
     [data-testid="stChatMessage"][data-testid*="user"] { background: var(--surface-raised); }
-    [data-testid="stElementContainer"]:has(.lil-timing) { display: none; }
+    [data-testid="stElementContainer"]:has(.lil-timing, .lil-last-timing) { display: none; }
     /* Monotone: grey out things that bring their own colour - alert boxes and
        code highlighting. The logo, emoji avatars and photos people attach keep
        their colour. */
@@ -440,6 +440,25 @@ st.markdown(
        wave script; browsers that can't use it fall back to a plain frost.
        ============================================================ */
 
+    /* The simple/full view switch: small and quiet in both views. */
+    .st-key-toggle_simple_ui { display: flex; justify-content: flex-end; }
+    .st-key-toggle_simple_ui .stButton > button {
+        min-height: 2.1rem;
+        padding: .2rem .8rem;
+        border: 1px solid var(--field-border);
+        background: transparent;
+        color: var(--muted);
+        font-size: .8rem;
+        font-weight: 600;
+        white-space: nowrap;
+        box-shadow: none;
+    }
+    .st-key-toggle_simple_ui .stButton > button:hover {
+        background: var(--accent-soft);
+        color: var(--ink);
+        transform: none;
+    }
+
     /* Sidebar buttons span the sidebar. */
     [data-testid="stSidebar"] :is(.st-key-new_chat, .st-key-delete_chat, [class*="st-key-open_"]),
     [data-testid="stSidebar"] :is(.st-key-new_chat, .st-key-delete_chat, [class*="st-key-open_"]) .stButton,
@@ -596,6 +615,115 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# ============================================================
+# SIMPLE VIEW
+# ============================================================
+# A calmer look for anyone who finds the full design too busy: no wave background, no glass
+# effects, glows or hover animations, just the core colours. Switched with the "simple view"
+# button at the top of the chat page; the choice is remembered in this browser (a cookie).
+
+SIMPLE_UI_COOKIE = "lil_buddy_simple_ui"
+if "simple_ui" not in st.session_state:
+    st.session_state.simple_ui = st.context.cookies.get(SIMPLE_UI_COOKIE) != "0"
+
+SIMPLE_UI_CSS = """
+<style>
+    /* plain background, no wave canvas, no glows */
+    .stApp { background: var(--bg) !important; }
+    #lil-buddy-waves { display: none !important; }
+    [data-testid="stSidebar"] {
+        background: var(--popover) !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+    }
+
+    /* every button: flat, outlined, no glass layers or movement */
+    .stButton > button, .stDownloadButton > button, .stPopover button,
+    [data-testid="stSidebar"] .stButton > button,
+    .st-key-analytics_scope button {
+        background: var(--field) !important;
+        border: 1px solid var(--field-border) !important;
+        border-radius: 10px !important;
+        box-shadow: none !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+        filter: none !important;
+        color: var(--ink) !important;
+        text-shadow: none !important;
+        transform: none !important;
+        transition: background .15s ease !important;
+    }
+    .stButton > button:hover, .stDownloadButton > button:hover, .stPopover button:hover,
+    .st-key-analytics_scope button:hover {
+        background: var(--surface-raised) !important;
+        transform: none !important;
+    }
+    .stButton > button::before, .stButton > button::after { content: none !important; }
+    [data-testid="stSidebar"] .st-key-home_logo .stButton > button { border: 0 !important; }  /* logo stays a plain image */
+
+    /* the one main action keeps solid contrast */
+    [data-testid="stSidebar"] .st-key-new_chat .stButton > button {
+        background: var(--btn) !important;
+        border-color: var(--btn) !important;
+        color: var(--btn-ink) !important;
+    }
+    /* saved chats: plain rows, the open one just bold */
+    [data-testid="stSidebar"] [class*="st-key-open_"]:not(.st-key-open_analytics) .stButton > button {
+        background: transparent !important;
+        border-color: transparent !important;
+        color: var(--muted) !important;
+    }
+    [data-testid="stSidebar"] [class*="st-key-open_"]:not(.st-key-open_analytics) .stButton > button[kind="primary"] {
+        background: var(--surface-raised) !important;
+        color: var(--strong) !important;
+    }
+    .st-key-analytics_scope [role="radiogroup"], .st-key-analytics_scope [data-baseweb="button-group"] {
+        background: transparent !important;
+        box-shadow: none !important;
+    }
+    .st-key-analytics_scope button[aria-checked="true"], .st-key-analytics_scope button[kind$="Active"] {
+        background: var(--btn) !important;
+        border-color: var(--btn) !important;
+        color: var(--btn-ink) !important;
+    }
+
+    /* links, chat box and cards without blur or shine */
+    .request-form-button {
+        background: var(--field) !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+    }
+    .request-form-button::after { transform: none !important; }
+    [data-testid="stChatInput"] button {
+        background: transparent !important;
+        box-shadow: none !important;
+        transform: none !important;
+    }
+    .welcome-card {
+        background: var(--surface) !important;
+        border-color: var(--border) !important;
+        box-shadow: none !important;
+    }
+    [data-testid="stChatMessage"] { box-shadow: none !important; }
+</style>
+"""
+if st.session_state.simple_ui:
+    st.markdown(SIMPLE_UI_CSS, unsafe_allow_html=True)
+
+# Tell the wave script on the page whether to draw (it pauses in simple view), and remember
+# the choice in this browser for next time.
+components.html(
+    f"""
+    <script>
+    window.parent.__lilBuddySimple = {"true" if st.session_state.simple_ui else "false"};
+    window.parent.document.cookie =
+        "{SIMPLE_UI_COOKIE}={"1" if st.session_state.simple_ui else "0"}; path=/; max-age=34560000; samesite=strict; secure";
+    </script>
+    """,
+    height=0,
+)
+
 
 # Mirror Streamlit's active theme onto <html data-lil-theme>. Streamlit paints
 # its own widgets from a theme it never exposes as an attribute, so the only
@@ -831,7 +959,10 @@ components.html(
         };
 
         const now = () => (performance.now() - t0) / 1000;
-        const draw = () => { if (mount()) { resize(); frame(reduced ? 3 : now()); } };
+        const draw = () => {
+            if (window.__lilBuddySimple) return;  // simple view: no waves (the canvas is hidden too)
+            if (mount()) { resize(); frame(reduced ? 3 : now()); }
+        };
         const loop = (ms) => {
             if (doc.hidden) { raf = 0; return; }
             raf = requestAnimationFrame(loop);
@@ -890,9 +1021,16 @@ components.html(
 # AI CONNECTION (Google Gemini free tier, with free backups)
 # ============================================================
 
-# Fingerprint of gemini_client.py. Passed to get_client so that after an update is pushed,
-# Streamlit builds a fresh client instead of reusing the one cached from the old code.
+# Fingerprint of gemini_client.py. When an update is pushed, Streamlit re-runs this file but
+# can keep the old gemini_client code (and the client built from it) in memory. So: reload the
+# module when its file has changed, and pass the fingerprint to get_client so a fresh client is
+# built from the new code. (No reboot needed after updating gemini_client.py.)
 CLIENT_CODE_VERSION = hashlib.sha256(Path(gemini_client.__file__).read_bytes()).hexdigest()[:12]
+if getattr(gemini_client, "_LOADED_VERSION", None) != CLIENT_CODE_VERSION:
+    if hasattr(gemini_client, "_LOADED_VERSION"):
+        gemini_client = importlib.reload(gemini_client)
+    gemini_client._LOADED_VERSION = CLIENT_CODE_VERSION
+Client = gemini_client.Client
 
 
 @st.cache_resource
@@ -1262,6 +1400,8 @@ def history_for_model() -> list[dict]:
     """Return a bounded copy of this conversation in the chat format gemini_client.py expects."""
     history = []
     for message in st.session_state.messages[-MAX_HISTORY_MESSAGES:]:
+        if message.get("busy"):
+            continue  # "I'm busy, try again" replies aren't part of the real conversation
         model_message = {
             "role": message["role"],
             "content": message["content"],
@@ -1270,6 +1410,29 @@ def history_for_model() -> list[dict]:
             model_message["images"] = message["images"]
         history.append(model_message)
     return history
+
+
+# Shown (in lil buddy's own voice, never as an error box) when no AI answered within the
+# time limit, or when a reply got cut off partway through.
+BUSY_REPLY = (
+    "ahh sorry, i'm getting a ton of messages rn 😵‍💫 send that again in a minute and i got u!"
+)
+CUT_OFF_NOTE = "\n\n*(oops, i got cut off there 😅 say \"continue\" and i'll finish)*"
+
+
+def reply_pieces(client: Client):
+    """The reply, piece by piece, with every failure turned into a normal chat message:
+    nothing answered in time -> BUSY_REPLY; cut off partway -> what was written + CUT_OFF_NOTE.
+    The details still go to the app's logs."""
+    wrote_something = False
+    try:
+        for piece in stream_buddy(client):
+            if piece:
+                wrote_something = True
+            yield piece
+    except Exception as error:
+        print("AI reply failed:", type(error).__name__, error)
+        yield CUT_OFF_NOTE if wrote_something else BUSY_REPLY
 
 
 def stream_buddy(client: Client):
@@ -2192,10 +2355,20 @@ if st.session_state.page == "analytics":
     render_footer()
     st.stop()
 
-brand_logo, brand_copy = st.columns([1, 6], vertical_alignment="center")
+brand_copy, view_switch = st.columns([6, 1], vertical_alignment="center")
 with brand_copy:
     st.markdown('<div class="brand-kicker">Your everyday AI sidekick</div>', unsafe_allow_html=True)
     st.markdown('<h1 class="brand-title">dharshan’s lil buddy</em></h1>', unsafe_allow_html=True)
+with view_switch:
+    simple_now = st.session_state.simple_ui
+    if st.button(
+        "full view" if simple_now else "simple view",
+        icon=":material/auto_awesome:" if simple_now else ":material/contrast:",
+        key="toggle_simple_ui",
+        help="Switch to the full design" if simple_now else "A calmer look: no animations or effects",
+    ):
+        st.session_state.simple_ui = not simple_now
+        st.rerun()
 st.markdown(
     '<p class="brand-subtitle">Ask anything, work through an idea, or attach an image for a closer look. </p>',
     unsafe_allow_html=True,
@@ -2230,7 +2403,9 @@ if submission:
     try:
         image_payloads = [encode_image(uploaded_image)] if uploaded_image else []
     except ValueError as error:
-        st.error(str(error))
+        # e.g. a file that isn't a readable image: say so in chat, not as an error box
+        with st.chat_message("assistant", avatar=LOGO_PATH):
+            st.markdown(f"hmm, i couldn't open that image 😕 {error}")
         st.stop()
 
     user_message = {
@@ -2239,26 +2414,29 @@ if submission:
         "images": image_payloads,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    # Saving to chat history is best-effort: if the database has a hiccup, lil buddy still
+    # answers (that chat just isn't saved), and the details go to the app's logs.
     created_conversation = False
     if not st.session_state.active_conversation_id:
-        st.session_state.active_conversation_id = create_conversation(
-            supabase, visitor_id, user_prompt
-        )
-        st.session_state.loaded_conversation_id = st.session_state.active_conversation_id
-        created_conversation = True
+        try:
+            st.session_state.active_conversation_id = create_conversation(
+                supabase, visitor_id, user_prompt
+            )
+            st.session_state.loaded_conversation_id = st.session_state.active_conversation_id
+            created_conversation = True
+        except Exception as error:
+            print("Couldn't start a saved chat:", type(error).__name__, error)
 
-    try:
-        save_message(
-            supabase,
-            st.session_state.active_conversation_id,
-            visitor_id,
-            user_message,
-        )
-    except Exception as error:
-        st.error("I couldn’t save this message. Please try again.")
-        with st.expander("Technical details"):
-            st.code(str(error))
-        st.stop()
+    if st.session_state.active_conversation_id:
+        try:
+            save_message(
+                supabase,
+                st.session_state.active_conversation_id,
+                visitor_id,
+                user_message,
+            )
+        except Exception as error:
+            print("Couldn't save the message to chat history:", type(error).__name__, error)
 
     st.session_state.messages.append(user_message)
     render_message(user_message)
@@ -2266,18 +2444,16 @@ if submission:
     with st.chat_message("assistant", avatar=LOGO_PATH):
         answer = None
         try:
-            # "Thinking…" shows until the first words arrive; then the reply appears as it is written.
+            # "Thinking…" shows until the first words arrive (at most about 10 seconds); then the
+            # reply appears as it is written. Failures come back as friendly chat text.
             with st.spinner("Thinking…"):
-                pieces = stream_buddy(client)
+                pieces = reply_pieces(client)
                 first_piece = next(pieces, "")
             answer = st.write_stream(chain([first_piece], pieces))
-        except Exception as error:
-            answer = None
-            st.error(
-                "I couldn’t reach the AI. Check your API key and connection, then try again."
-            )
-            with st.expander("Technical details"):
-                st.code(str(error))
+        except Exception as error:  # last resort: still a normal reply, never an error box
+            print("Showing the reply failed:", type(error).__name__, error)
+            answer = BUSY_REPLY
+            st.markdown(answer)
 
         # Which model answered and how long it took. Printed to the app's logs, and left on the
         # page as an invisible marker (CSS hides it) so the timing can be checked in a browser.
@@ -2289,6 +2465,7 @@ if submission:
             f'<span class="lil-timing" data-timing="{html.escape(timing, quote=True)}"></span>',
             unsafe_allow_html=True,
         )
+        st.session_state["last_ai_timing"] = timing
 
         if answer:
             assistant_message = {
@@ -2297,18 +2474,20 @@ if submission:
                 "images": [],
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+            if answer == BUSY_REPLY:
+                assistant_message["busy"] = True
             st.session_state.messages.append(assistant_message)
             try:
+                if not st.session_state.active_conversation_id:
+                    raise ValueError("no saved chat to add this to")
                 save_message(
                     supabase,
                     st.session_state.active_conversation_id,
                     visitor_id,
                     assistant_message,
                 )
-            except Exception as error:
-                st.warning("The reply was shown, but couldn’t be saved to chat history.")
-                with st.expander("Technical details"):
-                    st.code(str(error))
+            except Exception as error:  # the reply is on screen; saving is best-effort
+                print("Couldn't save the reply to chat history:", type(error).__name__, error)
     st.markdown(
         """
         <div id="scroll-anchor"></div>
@@ -2325,5 +2504,13 @@ if submission:
 
     if created_conversation:
         st.rerun()
+
+# The latest reply's timing, kept on the page (hidden) even after the reload that follows a new
+# chat's first message, so slow replies can be checked in a browser.
+if st.session_state.get("last_ai_timing"):
+    st.markdown(
+        f'<span class="lil-last-timing" data-timing="{html.escape(st.session_state["last_ai_timing"], quote=True)}"></span>',
+        unsafe_allow_html=True,
+    )
 
 render_footer()
