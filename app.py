@@ -2369,10 +2369,6 @@ with view_switch:
     ):
         st.session_state.simple_ui = not simple_now
         st.rerun()
-st.markdown(
-    '<p class="brand-subtitle">Ask anything, work through an idea, or attach an image for a closer look. </p>',
-    unsafe_allow_html=True,
-)
 
 if not st.session_state.messages:
     st.markdown(
